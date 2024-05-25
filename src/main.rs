@@ -1,337 +1,848 @@
-pub mod render;
 pub mod math;
-pub mod window;
+pub mod image;
+pub mod timer;
+pub mod input;
 
-use std::{arch::x86_64::_mm_crc32_u64, io::Read};
+use std::{arch::x86_64::_mm_movemask_epi8, sync::Arc};
 
-use math::*;
+use image::{ImageBuffer, ImageBufferMut, ImageView, ImageViewMut};
+use input::Input;
+use math::{Ext2, Ext2f32, Ext2us, Vec2, Vec2f, Vec3, Vec3f};
+use timer::Timer;
 
-impl std::fmt::Display for Vec3f {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        return f.write_fmt(format_args!("<{}, {}, {}>", self.x, self.y, self.z));
+struct Window {
+    window: Arc<winit::window::Window>,
+    surface_extent: Ext2us,
+    surface: softbuffer::Surface<Arc<winit::window::Window>, Arc<winit::window::Window>>,
+}
+
+struct WindowSurface<'t> {
+    buffer: softbuffer::Buffer<'t, Arc<winit::window::Window>, Arc<winit::window::Window>>,
+    extent: Ext2us,
+}
+
+pub trait WindowSurfaceTrait<'t>: ImageBufferMut<'t> {
+    fn present(self);
+}
+
+impl<'t> WindowSurface<'t> {
+    pub fn present(self) {
+        _ = self.buffer.present();
     }
 }
 
-pub struct Surface {
-    data: Vec<u32>,
-    extent: math::Vec2<usize>
+impl<'t> ImageBuffer<'t> for WindowSurface<'t> {
+    fn bits(&self) -> &[u32] {
+        &self.buffer
+    }
+
+    fn extent(&self) -> Ext2us {
+        self.extent.clone()
+    }
+
+    fn stride(&self) -> usize {
+        self.extent.w
+    }
 }
 
-impl Surface {
-    pub fn new(width: usize, height: usize) -> Surface {
-        Surface {
-            data: {
-                let mut v = Vec::with_capacity(width * height);
-                v.resize(width * height, 0xFF000000);
-                v
+impl<'t> ImageBufferMut<'t> for WindowSurface<'t> {
+    fn bits_mut(&mut self) -> &mut [u32] {
+        &mut self.buffer
+    }
+}
+
+impl Window {
+    pub fn new(event_loop: &winit::event_loop::ActiveEventLoop) -> Option<Self> {
+        let window = Arc::new(event_loop.create_window(winit::window::WindowAttributes::default()
+            .with_title("Software BSP-Based 3D")
+        ).ok()?);
+        let mut s = Self {
+            surface_extent: {
+                let e = window.inner_size();
+                Ext2us::new(e.width as usize, e.height as usize)
             },
-            extent: math::Vec2::<usize>::new(width, height),
+            surface: softbuffer::Surface::new(&softbuffer::Context::new(window.clone()).ok()?, window.clone()).ok()?,
+            window,
+        };
+
+        s.resize(s.surface_extent.clone());
+
+        Some(s)
+    }
+
+    pub fn resize(&mut self, new_extent: Ext2us) {
+        let width = std::num::NonZeroU32::try_from(new_extent.w as u32).unwrap_or(std::num::NonZeroU32::MIN);
+        let height = std::num::NonZeroU32::try_from(new_extent.h as u32).unwrap_or(std::num::NonZeroU32::MIN);
+
+        self.surface_extent = new_extent;
+
+        _ = self.surface.resize(width, height);
+    }
+
+    pub fn get_surface<'t>(&'t mut self) -> Option<WindowSurface<'t>> {
+        let extent = {
+            let e = self.window.inner_size();
+            Ext2us::new(e.width as usize, e.height as usize)
+        };
+        if extent != self.surface_extent {
+            self.resize(extent);
         }
-    }
 
-    pub fn flush(&mut self, mut sdl_surface: sdl2::video::WindowSurfaceRef) -> Result<(), String> {
-        let data_surface = sdl2::surface::Surface::from_data(unsafe {
-            let s: &mut [u8] = std::slice::from_raw_parts_mut(std::mem::transmute(self.data.as_mut_ptr()), self.data.len() * 4);
-
-            s
-        }, self.extent.x as u32, self.extent.y as u32, self.extent.x as u32 * 4, sdl2::pixels::PixelFormatEnum::RGBX8888)?;
-
-        let dst_size = sdl_surface.size();
-        data_surface.blit(
-            sdl2::rect::Rect::new(0, 0, self.extent.x as u32, self.extent.y as u32), &mut sdl_surface,
-            sdl2::rect::Rect::new(0, 0, dst_size.0, dst_size.1))?;
-        sdl_surface.update_window()?;
-        Ok(())
-    }
-
-    pub fn resize(&mut self, width: usize, height: usize) {
-        self.extent.x = width;
-        self.extent.y = height;
-        self.data.resize(width * height, 0xFF000000);
+        Some(WindowSurface {
+            buffer: self.surface.buffer_mut().ok()?,
+            extent: self.surface_extent.clone(),
+        })
     }
 }
 
-impl<'a> window::Surface<'a> for Surface {
-    fn get_data<'b>(&'b self) -> &'b [u32] {
-        self.data.as_slice()
-    }
-
-    fn get_data_mut<'b>(&'b mut self) -> &'b mut [u32] {
-        self.data.as_mut_slice()
-    }
-
-    fn get_extent(&self) -> math::Vec2<usize> {
-        self.extent
-    }
-}
-struct Timer {
-    start_time_point: std::time::Instant,
-    time_point: std::time::Instant,
-    fps_time_point: std::time::Instant,
-    time: f32,
-    delta_time: f32,
-    fps: f32,
-    fps_counter: u32,
-    fps_duration: f32,
+/// RGBX8 surface representation structure
+struct Surface<'t> {
+    pub extent: Ext2us,
+    pub stride: usize,
+    pub bits: &'t mut [u32],
 }
 
-impl Timer {
-    pub fn new() -> Self {
-        let now = std::time::Instant::now();
+impl<'t> Surface<'t> {
+    pub fn new(data: &'t mut dyn ImageBufferMut<'t>) -> Self {
         Self {
-            start_time_point: now.clone(),
-            time_point: now.clone(),
-            fps_time_point: now.clone(),
-            time: 0.0,
-            delta_time: 0.01,
-            fps: 30.0,
-            fps_counter: 0,
-            fps_duration: 1.0,
+            extent: data.extent(),
+            stride: data.stride(),
+            bits: data.bits_mut(),
         }
     }
 
-    pub fn response(&mut self) {
-        let now = std::time::Instant::now();
-
-        self.time = (now - self.start_time_point).as_secs_f32();
-        self.delta_time = (now - self.time_point).as_secs_f32();
-
-
-        self.fps_counter += 1;
-
-        let fps_duration = (now - self.fps_time_point).as_secs_f32();
-        if fps_duration >= self.fps_duration {
-            self.fps = self.fps_counter as f32 / fps_duration;
-            self.fps_time_point = now;
-            self.fps_counter = 0;
-        }
-
-        self.time_point = now;
+    #[inline]
+    pub unsafe fn set_pixel_unchecked(&mut self, x: usize, y: usize, color: u32) {
+        *self.bits.get_unchecked_mut(y * self.stride + x) = color;
     }
 
-    pub fn get_time(&self) -> f32 {
-        self.time
-    }
+    /// Line clipping in on (0, 0, width, height) rectangle function
+    /// * `x0`, `y0` - first line point position
+    /// * `x1`, `y1` - second line point position
+    /// * `w`, `h` - clipping surface size
+    /// * Returns (optionally, line can be clipped fully), clipped line points, granted, that they are contained in (0, 0, w, h) rectangle.
+    fn clip_line(mut x0: isize, mut y0: isize, mut x1: isize, mut y1: isize, w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {
+        // Clip line
+        const LOC_INSIDE    : u32 = 0;
+        const LOC_LEFT    : u32 = 1;
+        const LOC_RIGHT    : u32 = 2;
+        const LOC_BOTTOM    : u32 = 4;
+        const LOC_TOP    : u32 = 8;
 
-    pub fn get_delta_time(&self) -> f32 {
-        self.delta_time
-    }
+        let w = w as isize - 1;
+        let h = h as isize - 1;
 
-    pub fn get_fps(&self) -> f32 {
-        self.fps
-    }
-}
+        let get_point_code = |x: isize, y: isize| {
+            let mut code = LOC_INSIDE;
 
-pub fn load_obj(path: &str) -> Result<render::Primitive, String> {
-    let text = {
-        let mut file = std::fs::File::open(path).map_err(|err| err.to_string())?;
-        let mut buf = String::new();
+            if x < 0 { code |= LOC_LEFT; }
+            if x > w { code |= LOC_RIGHT; }
+            if y < 0 { code |= LOC_TOP; }
+            if y > h { code |= LOC_BOTTOM; }
 
-        _ = file.read_to_string(&mut buf);
+            code
+        };
 
-        buf
-    };
+        let mut code_0 = get_point_code(x0, y0);
+        let mut code_1 = get_point_code(x1, y1);
 
-    let mut positions = Vec::<Vec3f>::new();
-    let mut normals = Vec::<Vec3f>::new();
-
-    positions.push(Vec3f {x: 0.0, y: 0.0, z: 0.0});
-    normals.push(Vec3f {x: 0.0, y: 1.0, z: 0.0});
-
-    let mut primitive_idx = Vec::<u32>::new();
-    let mut primitive_ns = Vec::<Vec3f>::new();
-
-    for (line_number, line) in text.split('\n').enumerate() {
-        let line = line.trim();
-        let elems: Vec<&str> = line.split(' ').collect();
-
-        if elems.len() < 1 {
-            continue;
-        }
-
-        match *unsafe { elems.get_unchecked(0) } {
-            "v" => {
-                if elems.len() >= 4 {
-                    unsafe {
-                        positions.push(Vec3f {
-                            x: elems.get_unchecked(1).parse::<f32>().unwrap_or(0.0),
-                            y: elems.get_unchecked(2).parse::<f32>().unwrap_or(0.0),
-                            z: elems.get_unchecked(3).parse::<f32>().unwrap_or(0.0),
-                        });
-                    }
-                }
-
-            },
-            "vn" => {
-                if elems.len() >= 4 {
-                    unsafe {
-                        normals.push(Vec3f {
-                            x: elems.get_unchecked(1).parse::<f32>().unwrap_or(0.0),
-                            y: elems.get_unchecked(2).parse::<f32>().unwrap_or(0.0),
-                            z: elems.get_unchecked(3).parse::<f32>().unwrap_or(0.0),
-                        });
-                    }
-                }
-            },
-            "f" => if elems.len() >= 3 {
-                let mut vertex_count: usize = 0;
-                let mut normal = Vec3f::new(0.0, 0.0, 0.0);
-                primitive_idx.push(0); // new vertex
-                primitive_idx.push(primitive_ns.len() as u32); // new normal
-                for vertex in &elems[1..] {
-                    vertex_count += 1;
-
-                    let components: Vec<&str> = vertex.split('/').collect();
-
-                    if components.len() != 3 {
-                        return Err(format!("OBJ Parsing error({path}, {line_number}): incorrect number of vertex components"));
-                    }
-                    unsafe {
-                        normal += *normals.get_unchecked(components.get_unchecked(2).parse::<u32>().unwrap_or(0) as usize);
-                        primitive_idx.push(components.get_unchecked(0).parse::<u32>().unwrap_or(0));
-                    }
-                }
-
-                unsafe {
-                    let len = primitive_idx.len();
-                    *primitive_idx.get_unchecked_mut(len - vertex_count - 2) = vertex_count as u32;
-                }
-                primitive_ns.push(normal.normalized());
+        if 'intersection_loop: loop {
+            if (code_0 | code_1) == LOC_INSIDE {
+                break 'intersection_loop true;
             }
-            _ => {},
-        }
-    }
 
-    Ok(render::Primitive {
-        color: 0x00FF00,
-        indices: primitive_idx,
-        positions,
-        normals: primitive_ns,
-    })
-}
+            if (code_0 & code_1) != LOC_INSIDE {
+                break 'intersection_loop false;
+            }
 
-fn main() {
-    let sdl = sdl2::init().unwrap();
-    let video = sdl.video().unwrap();
-    let mut event_pump = sdl.event_pump().unwrap();
-
-    let mut window = video.window("TioT2 Wire 3D", 800, 600)
-        .resizable()
-        .build().unwrap();
-
-    let mut render = render::Render::new();
-    let mut surface = Surface::new(800, 600);
-    let mut timer = Timer::new();
-    let mut frame = 0;
-
-    let cow = load_obj("models/e1m1.obj").unwrap();
-    let triangle = render::Primitive {
-        color: 0x00FF00,
-        indices: vec![3, 0, 0, 1, 2],
-        normals: vec![Vec3f::new(0.0, 0.0, 1.0)],
-        positions: vec![
-            Vec3f::new( 0.000,  1.000, 0.000),
-            Vec3f::new(-0.866, -0.500, 0.000),
-            Vec3f::new( 0.866, -0.500, 0.000),
-        ],
-    };
-
-    // render.get_camera_mut().set(&Vec3f::new(0.0, 0.0, -50.0), &Vec3f::new(0.0, 0.0, 0.0), &Vec3f::new(0.0, 1.0, 0.0));
-
-    'main_loop: loop {
-        'event_loop: loop {
-            let event = match event_pump.poll_event() {
-                Some(event) => event,
-                None => break 'event_loop,
+            let out_code = if code_0 != LOC_INSIDE {
+                code_0
+            } else {
+                code_1
             };
 
-            match event {
-                sdl2::event::Event::Window { window_id, win_event, .. } => if window_id == window.id() {
-                    match win_event {
-                        sdl2::event::WindowEvent::Close => break 'main_loop,
-                        sdl2::event::WindowEvent::Resized(width, height) => surface.resize(width.unsigned_abs() as usize, height.unsigned_abs() as usize),
-                        _ => {},
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+
+            let (px, py) = if out_code & LOC_TOP != 0 {
+                (x0 - dx * y0 / dy, 0)
+            } else if out_code & LOC_BOTTOM != 0 {
+                (x0 + dx * (h - y0) / dy, h)
+            } else if out_code & LOC_LEFT != 0 {
+                (0, y0 - dy * x0 / dx)
+            } else if out_code & LOC_RIGHT != 0 {
+                (w, y0 + dy * (w - x0) / dx)
+            } else {
+                break 'intersection_loop false;
+            };
+
+            if out_code == code_0 {
+                x0 = px;
+                y0 = py;
+                code_0 = get_point_code(x0, y0);
+            } else {
+                x1 = px;
+                y1 = py;
+                code_1 = get_point_code(x1, y1);
+            }
+        } {
+            // Clipped values are safe to transmute into unsigned
+            unsafe {
+                Some((
+                    std::mem::transmute::<isize, usize>(x0),
+                    std::mem::transmute::<isize, usize>(y0),
+                    std::mem::transmute::<isize, usize>(x1),
+                    std::mem::transmute::<isize, usize>(y1),
+                ))
+            }
+        } else {
+            None
+        }
+    } // fn clip_line
+
+    pub fn clear(&mut self, tone: u8) {
+        unsafe {
+            let mut pptr = self.bits.as_mut_ptr();
+            let pend = pptr.add(self.stride * self.extent.h);
+
+            while pptr < pend {
+                pptr.write_bytes(tone, self.stride);
+                pptr = pptr.add(self.stride);
+            }
+        }
+    }
+
+    pub fn draw_line(&mut self, x0: isize, y0: isize, x1: isize, y1: isize, color: u32) {
+        if let Some((x0, y0, x1, y1)) = Self::clip_line(x0, y0, x1, y1, self.extent.w, self.extent.h) {
+            unsafe {
+                self.draw_line_unchecked(x0, y0, x1, y1, color);
+            }
+        }
+    }
+
+    pub unsafe fn draw_line_unchecked(&mut self, x0: usize, y0: usize, x1: usize, y1: usize, color: u32) {
+        let (mut dy, sy): (usize, usize) = if y1 < y0 {
+            (y0 - y1, self.stride.wrapping_neg())
+        } else {
+            (y1 - y0, self.stride)
+        };
+        let (mut dx, sx): (usize, usize) = if x1 < x0 {
+            (x0 - x1, 1usize.wrapping_neg())
+        } else {
+            (x1 - x0, 1usize)
+        };
+
+        let mut pptr = self.bits.as_mut_ptr().wrapping_add(y0 * self.stride + x0);
+        pptr.write(color);
+
+        if dx >= dy {
+            let ie = 2 * dy;
+            let mut f = ie.wrapping_sub(dx);
+            let ine = ie.wrapping_sub(2 * dx);
+
+            while dx != 0 {
+                pptr = pptr.wrapping_add(sx);
+                pptr.write(color);
+                dx = dx.wrapping_sub(1);
+
+                if f < std::mem::transmute(isize::MIN) {
+                    pptr = pptr.wrapping_add(sy);
+                    f = f.wrapping_add(ine);
+                } else {
+                    f = f.wrapping_add(ie);
+                }
+            }
+        } else {
+            let ie = 2 * dx;
+            let mut f = ie.wrapping_sub(dy);
+            let ine = ie.wrapping_sub(2 * dy);
+
+            while dy != 0 {
+                pptr = pptr.wrapping_add(sy);
+                pptr.write(color);
+                dy = dy.wrapping_sub(1);
+
+                if f < std::mem::transmute(isize::MIN) {
+                    pptr = pptr.wrapping_add(sx);
+                    f = f.wrapping_add(ine);
+                } else {
+                    f = f.wrapping_add(ie);
+                }
+            }
+        }
+    } // fn draw_line_unchecked
+
+    pub fn draw_polygon_border(&mut self, polygon: &[Vec2<isize>], color: u32) {
+        if polygon.len() < 3 {
+            return;
+        }
+
+        unsafe {
+            let mut fp = polygon.as_ptr();
+            let fpe = fp.add(polygon.len() - 1);
+
+            self.draw_line(fp.read().x, fp.read().y, fpe.read().x, fpe.read().y, color);
+            while fp < fpe {
+                self.draw_line(fp.read().x, fp.read().y, fp.add(1).read().x, fp.add(1).read().y, color);
+                fp = fp.add(1);
+            }
+        }
+    }
+
+    pub fn draw_polygon(&mut self, polygon: &[Vec2<isize>], color: u32) {
+        const INVALID_INDEX: usize = !0usize;
+
+        let (start_index, end_index) = {
+            let mut min_y = isize::MAX;
+            let mut max_y = isize::MIN;
+            let mut min_index = INVALID_INDEX;
+            let mut max_index = INVALID_INDEX;
+
+            for (index, v) in polygon.iter().enumerate() {
+                if v.y < min_y {
+                    min_y = v.y;
+                    min_index = index;
+                }
+                if v.y > max_y {
+                    max_y = v.y;
+                    max_index = index;
+                }
+            }
+
+            (min_index, max_index)
+        };
+
+        if start_index == INVALID_INDEX {
+            return;
+        }
+        let len = polygon.len();
+
+        unsafe {
+            let mut y = polygon.get_unchecked(start_index).y;
+            let ey = polygon.get_unchecked(end_index).y;
+
+            let mut li = start_index;
+            let mut ri = start_index;
+
+
+            let mut lp = *polygon.get_unchecked(li);
+            let mut lfdxdy = 0f32;
+            let mut lfx = lp.x as f32;
+
+            let mut rp = *polygon.get_unchecked(ri);
+            let mut rfdxdy = 0f32;
+            let mut rfx = rp.x as f32;
+
+            let extent = Ext2::new(self.extent.w as isize, self.extent.h as isize);
+            let bits = self.bits.as_mut_ptr();
+
+            while y <= ey {
+                if y >= lp.y {
+                    li = (li + 1) % len;
+                    let new_lp = *polygon.get_unchecked(li);
+
+                    lfdxdy = (new_lp.x - lp.x) as f32 / (new_lp.y - lp.y) as f32;
+                    lfx = lp.x as f32;
+                    lp = new_lp;
+                } else {
+                    lfx += lfdxdy;
+                }
+
+                if y >= rp.y {
+                    ri = (ri + len - 1) % len;
+                    let new_rp = *polygon.get_unchecked(ri);
+
+                    rfdxdy = (new_rp.x - rp.x) as f32 / (new_rp.y - rp.y) as f32;
+                    rfx = rp.x as f32;
+                    rp = new_rp;
+                } else {
+                    rfx += rfdxdy;
+                }
+
+                if y >= 0 && y < extent.h {
+                    let lbx = std::mem::transmute::<isize, usize>((lfx.to_int_unchecked::<isize>()).clamp(0, extent.w));
+                    let rbx = std::mem::transmute::<isize, usize>((rfx.to_int_unchecked::<isize>()).clamp(0, extent.w));
+                    let bp = bits.add(std::mem::transmute::<isize, usize>(y) * self.stride);
+
+                    let mut p = bp.add(lbx.min(rbx));
+                    let end = bp.add(lbx.max(rbx) + 1);
+
+                    while p < end {
+                        *p = color;
+                        p = p.add(1);
+                    }
+                }
+
+                y += 1;
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Camera {
+    pub location: Vec3f,
+    pub world_to_camera: Vec3<Vec3f>,
+}
+
+impl Camera {
+    pub fn new() -> Self {
+        Self {
+            location: (0.0, 0.0, 0.0).into(),
+            world_to_camera: (
+                (1.0, 0.0, 0.0).into(), // Right
+                (0.0, 1.0, 0.0).into(), // Up
+                (0.0, 0.0, 1.0).into(), // Dir
+            ).into(),
+        }
+    }
+
+    pub fn from_loc_at_up(loc: Vec3f, at: Vec3f, up: Vec3f) -> Camera {
+        let direction = (at - loc).normalized();
+        let right = (up % direction).normalized();
+        let up = (direction % right).normalized();
+
+        Self {
+            location: loc,
+            world_to_camera: Vec3::new(right, up, direction)
+        }
+    }
+
+    pub fn normalize_basis(&mut self) {
+        self.world_to_camera.z.normalize();
+        self.world_to_camera.x = (self.world_to_camera.y % self.world_to_camera.z).normalized();
+        self.world_to_camera.y = (self.world_to_camera.z % self.world_to_camera.x).normalized();
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct TextureId {
+    value: u16,
+}
+
+impl TextureId {
+    const INVALID_TEXTURE_ID: u16 = 0xFFFF;
+
+    pub fn invalid() -> TextureId {
+        TextureId {
+            value: Self::INVALID_TEXTURE_ID
+        }
+    }
+
+    pub fn from_index(index: u16) -> TextureId {
+        TextureId { value: index, }
+    }
+
+    pub fn into_index(self) -> u16 {
+        self.value
+    }
+
+    pub fn is_valid(self) -> bool {
+        self.value == Self::INVALID_TEXTURE_ID
+    }
+}
+
+pub struct Polygon {
+    pub vertices: Vec<Vec3f>,
+    pub normal: Vec3f,
+    pub texture_u: Vec3f,
+    pub texture_v: Vec3f,
+    pub texture_id: TextureId,
+}
+
+pub struct Leaf {
+    pub polygons: Vec<Polygon>,
+}
+
+pub struct DivisorPlane {
+    pub back: Option<Leaf>,
+    pub front: Option<Leaf>,
+    pub plane: Plane,
+}
+
+pub struct Plane {
+    pub pivot: Vec3f,
+    pub normal: Vec3f,
+}
+
+impl PartialEq for Plane {
+    fn eq(&self, other: &Self) -> bool {
+        (self.normal ^ other.normal).abs() >= 1.0 - f32::EPSILON && ((self.pivot - other.pivot) ^ self.normal).abs() <= f32::EPSILON
+    }
+}
+
+impl Eq for Plane {
+    fn assert_receiver_is_total_eq(&self) {
+
+    }
+}
+
+pub struct BspTreeElement {
+
+}
+
+struct Bsp {
+}
+
+struct Render {
+    camera: Camera,
+}
+
+pub struct Mesh {
+    pub vertices: Vec<Vec3f>,
+    pub normals: Vec<Vec3f>,
+    pub indices: Vec<u32>,
+}
+
+impl Mesh {
+    pub fn from_obj<'t>(obj_lines: impl Iterator<Item = &'t str>) -> Option<Mesh> {
+        let mut positions = Vec::<Vec3f>::new();
+        let mut normals = Vec::<Vec3f>::new();
+
+        positions.push(Vec3f {x: 0.0, y: 0.0, z: 0.0});
+        normals.push(Vec3f {x: 0.0, y: 1.0, z: 0.0});
+
+        let mut primitive_idx = Vec::<u32>::new();
+        let mut primitive_ns = Vec::<Vec3f>::new();
+
+        for line in obj_lines {
+            let line = line.trim();
+            let elems: Vec<&str> = line.split(' ').collect();
+
+            if elems.len() < 1 {
+                continue;
+            }
+
+            match *unsafe { elems.get_unchecked(0) } {
+                "v" => {
+                    if elems.len() >= 4 {
+                        unsafe {
+                            positions.push(Vec3f {
+                                x: elems.get_unchecked(1).parse::<f32>().unwrap_or(0.0),
+                                y: elems.get_unchecked(2).parse::<f32>().unwrap_or(0.0),
+                                z: elems.get_unchecked(3).parse::<f32>().unwrap_or(0.0),
+                            });
+                        }
+                    }
+
+                },
+                "vn" => {
+                    if elems.len() >= 4 {
+                        unsafe {
+                            normals.push(Vec3f {
+                                x: elems.get_unchecked(1).parse::<f32>().unwrap_or(0.0),
+                                y: elems.get_unchecked(2).parse::<f32>().unwrap_or(0.0),
+                                z: elems.get_unchecked(3).parse::<f32>().unwrap_or(0.0),
+                            });
+                        }
                     }
                 },
-                sdl2::event::Event::Quit{..} => break 'main_loop,
+                "f" => if elems.len() >= 3 {
+                    let mut vertex_count: usize = 0;
+                    let mut normal = Vec3f::new(0.0, 0.0, 0.0);
+                    primitive_idx.push(0); // new vertex
+                    primitive_idx.push(primitive_ns.len() as u32); // new normal
+                    for vertex in &elems[1..] {
+                        vertex_count += 1;
+
+                        let components: Vec<&str> = vertex.split('/').collect();
+
+                        if components.len() != 3 {
+                            return None;
+                        }
+                        unsafe {
+                            normal += *normals.get_unchecked(components.get_unchecked(2).parse::<u32>().unwrap_or(0) as usize);
+                            primitive_idx.push(components.get_unchecked(0).parse::<u32>().unwrap_or(0));
+                        }
+                    }
+
+                    unsafe {
+                        let len = primitive_idx.len();
+                        *primitive_idx.get_unchecked_mut(len - vertex_count - 2) = vertex_count as u32;
+                    }
+                    primitive_ns.push(normal.normalized());
+                }
                 _ => {},
             }
         }
 
-        // Camera control
-        'camera_control: {
-            let state = event_pump.keyboard_state();
-
-            if state.is_scancode_pressed(sdl2::keyboard::Scancode::F11) {
-                if window.fullscreen_state() == sdl2::video::FullscreenType::Off {
-                    _ = window.set_fullscreen(sdl2::video::FullscreenType::True);
-                } else {
-                    _ = window.set_fullscreen(sdl2::video::FullscreenType::Off);
-                }
-            }
-
-            let move_axis = Vec3f::new(
-                (state.is_scancode_pressed(sdl2::keyboard::Scancode::D) as i32 - state.is_scancode_pressed(sdl2::keyboard::Scancode::A) as i32) as f32,
-                (state.is_scancode_pressed(sdl2::keyboard::Scancode::R) as i32 - state.is_scancode_pressed(sdl2::keyboard::Scancode::F) as i32) as f32,
-                (state.is_scancode_pressed(sdl2::keyboard::Scancode::W) as i32 - state.is_scancode_pressed(sdl2::keyboard::Scancode::S) as i32) as f32,
-            );
-            let rotate_axis = Vec2f::new(
-              (state.is_scancode_pressed(sdl2::keyboard::Scancode::Right) as i32 - state.is_scancode_pressed(sdl2::keyboard::Scancode::Left) as i32) as f32,
-              (state.is_scancode_pressed(sdl2::keyboard::Scancode::Down) as i32 - state.is_scancode_pressed(sdl2::keyboard::Scancode::Up) as i32) as f32,
-            );
-
-            if move_axis.length() <= 0.01 && rotate_axis.length() <= 0.01 {
-                break 'camera_control;
-            }
-
-            let camera = render.get_camera_mut();
-
-            let camera_location= camera.get_location();
-            let movement_delta = (
-                camera_location.right     * move_axis.x +
-                camera_location.up        * move_axis.y +
-                camera_location.direction * move_axis.z
-            ) * timer.get_delta_time() * 8.0;
-
-            let mut azimuth = camera_location.direction.y.acos();
-            let mut elevator = camera_location.direction.z.signum() * (
-                camera_location.direction.x / (
-                    camera_location.direction.x * camera_location.direction.x +
-                    camera_location.direction.z * camera_location.direction.z
-                ).sqrt()
-            ).acos();
-
-            elevator += rotate_axis.x * timer.get_delta_time() * 2.0;
-            azimuth += rotate_axis.y * timer.get_delta_time() * 2.0;
-
-            azimuth = azimuth.clamp(0.01, std::f32::consts::PI - 0.01);
-
-            let new_direction = Vec3f{
-                x: azimuth.sin() * elevator.cos(),
-                y: azimuth.cos(),
-                z: azimuth.sin() * elevator.sin()
-            };
-
-            camera.set(&(camera_location.location + movement_delta), &(camera_location.location + movement_delta + new_direction), &Vec3f {x: 0.0, y: 1.0, z: 0.0});
-        }
-
-        timer.response();
-
-        let mut context = render.start(&mut surface);
-
-        // rendering
-        context.draw(&triangle);
-        context.draw(&cow);
-
-        context.finish();
-
-        if let Ok(dst_surface) = window.surface(&event_pump) {
-            _ = surface.flush(dst_surface);
-        }
-
-        if frame % 333 == 0 {
-            println!("{}", timer.get_fps());
-        }
-        frame += 1;
+        Some(Mesh {
+            indices: primitive_idx,
+            vertices: positions,
+            normals: normals,
+        })
     }
 }
+
+impl Render {
+    /// Render creation function
+    pub fn new() -> Self {
+        Self {
+            camera: Camera::from_loc_at_up(
+                Vec3f::new(2.0,2.0, 2.0),
+                Vec3f::new(0.0, 0.0, 0.0),
+                Vec3f::new(0.0, 1.0, 0.0),
+            ),
+        }
+    }
+
+    pub fn get_camera(&self) -> &Camera {
+        &self.camera
+    }
+
+    pub fn set_camera(&mut self, camera: Camera) {
+        self.camera = camera;
+    }
+
+    pub fn render_mesh_wireframes<'t>(&mut self, mut window_surface: WindowSurface, mesh_set: impl Iterator<Item = &'t Mesh>) {
+        let mut view = window_surface.view_mut(math::Rect::<usize>::new(0..window_surface.extent().w, 0..window_surface.extent().h)).unwrap();
+        let mut surface = Surface::new(&mut view);
+
+        surface.clear(0xFF);
+
+        let extent = Ext2f32::new(surface.extent.w as f32, surface.extent.h as f32);
+
+        let proj_near = 0.1;
+        let proj_far = 100.0;
+        let proj_w = 0.1;
+        let proj_h = 0.1;
+
+        let proj_inv_near = 1.0 / proj_near;
+        let proj_inv_far = 1.0 / proj_far;
+
+        let proj_ext_min = f32::max(extent.w, extent.h);
+        let proj_x_x = 2.0 * proj_near / proj_w * extent.h / proj_ext_min;
+        let proj_y_y = -2.0 * proj_near / proj_h * extent.w / proj_ext_min;
+
+        let cam_right = self.camera.world_to_camera.x;
+        let cam_up = self.camera.world_to_camera.y;
+        let cam_dir = self.camera.world_to_camera.z;
+
+        let cam_loc_right = self.camera.location ^ cam_right;
+        let cam_loc_up = self.camera.location ^ cam_up;
+        let cam_loc_dir = self.camera.location ^ cam_dir;
+
+        let proj_x_add = extent.w / 2.0;
+        let proj_x_mul = proj_x_add * proj_x_x;
+
+        let proj_y_add = extent.h / 2.0;
+        let proj_y_mul = proj_y_add * proj_y_y;
+
+        let to_camera_space = |pt: Vec3f| {
+            let z = 1.0 / (pt.x * cam_dir.x   + pt.y * cam_dir.y   + pt.z * cam_dir.z   - cam_loc_dir);
+            Vec3f::new(
+                (pt.x * cam_right.x + pt.y * cam_right.y + pt.z * cam_right.z - cam_loc_right) * z * proj_x_mul + proj_x_add,
+                (pt.x * cam_up.x    + pt.y * cam_up.y    + pt.z * cam_up.z    - cam_loc_up   ) * z * proj_y_mul + proj_y_add,
+                z
+            )
+        };
+
+        let mut polygon = Vec::<Vec3f>::with_capacity(16);
+        let mut ipolygon = Vec::<Vec2::<isize>>::with_capacity(16);
+
+        for mesh in mesh_set {
+            unsafe {
+                let positions = mesh.vertices.as_ptr();
+
+                let mut index = mesh.indices.as_ptr();
+                let index_end = index.add(mesh.indices.len());
+
+                while index < index_end {
+                    let face_end = index.add(*index as usize + 2);
+
+                    index = index.add(2);
+
+                    while index < face_end {
+                        polygon.push(to_camera_space(*positions.add(*index as usize)));
+                        index = index.add(1);
+                    }
+
+                    'rendering: {
+                        {
+                            let (x0, y0, _) = polygon.get_unchecked(0).into_tuple();
+                            let (x1, y1, _) = polygon.get_unchecked(1).into_tuple();
+                            let (x2, y2, _) = polygon.get_unchecked(2).into_tuple();
+                            let dx0 = x1 - x0;
+                            let dy0 = y1 - y0;
+                            let dx1 = x2 - x1;
+                            let dy1 = y2 - y1;
+                            if dx0 * dy1 - dy0 * dx1 <= 0.0 {
+                                break 'rendering;
+                            }
+                        }
+
+                        ipolygon.clear();
+                        for p in &polygon {
+                            ipolygon.push(Vec2::<isize>::new(
+                                p.x.to_int_unchecked::<isize>(),
+                                p.y.to_int_unchecked::<isize>()
+                            ));
+                        }
+                        let color = 0xCC;
+                        surface.draw_polygon(&ipolygon, u32::from_le_bytes([color, color, color, 0]));
+
+                        let mut fp = polygon.as_ptr();
+                        let fpe = fp.add(polygon.len() - 1);
+                        let mut draw = |p0: Vec3f, p1: Vec3f| {
+                            if p0.z >= proj_inv_near || p1.z >= proj_inv_near || p0.z <= 0.0 || p1.z <= 0.0 {
+                                return;
+                            }
+                            let color = 0;
+                            surface.draw_line(
+                                p0.x.to_int_unchecked::<isize>(),
+                                p0.y.to_int_unchecked::<isize>(),
+                                p1.x.to_int_unchecked::<isize>(),
+                                p1.y.to_int_unchecked::<isize>(),
+                                color
+                            );
+                        };
+
+                        draw(fp.read(), fpe.read());
+                        while fp < fpe {
+                            draw(fp.read(), fp.add(1).read());
+                            fp = fp.add(1);
+                        }
+                    }
+
+                    polygon.clear();
+                    index = face_end;
+                }
+
+            }
+        }
+
+        window_surface.present();
+    }
+}
+
+struct Application {
+    window: Option<Window>,
+    render: Render,
+    timer: Timer,
+    input: Input,
+
+    mesh: Mesh,
+}
+
+impl Application {
+    pub fn new() -> Self {
+        Self {
+            window: None,
+            render: Render::new(),
+            timer: Timer::new(),
+            input: Input::new(),
+            mesh: Mesh::from_obj(include_str!("../models/rei.obj").lines()).unwrap(),
+        }
+    }
+}
+
+impl winit::application::ApplicationHandler for Application {
+    fn resumed(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
+        self.window = Window::new(event_loop);
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &winit::event_loop::ActiveEventLoop,
+        _window_id: winit::window::WindowId,
+        event: winit::event::WindowEvent,
+    ) {
+        match event {
+            winit::event::WindowEvent::CloseRequested => {
+                event_loop.exit();
+            }
+            winit::event::WindowEvent::KeyboardInput { event, .. } => {
+                if let winit::keyboard::PhysicalKey::Code(code) = event.physical_key {
+                    self.input.on_key_change(code, event.state == winit::event::ElementState::Pressed);
+                }
+            }
+            winit::event::WindowEvent::RedrawRequested => if let Some(window_context) = self.window.as_mut() {
+
+                'camera_control: {
+                    let input_state = self.input.get_state();
+                    let timer_state = self.timer.get_state();
+                    let delta_time = timer_state.get_delta_time() as f32;
+
+                    unsafe {
+                        static mut T: Option<std::time::Instant> = None;
+
+                        if let Some(time) = T {
+                            let now = std::time::Instant::now();
+                            let delta = now.duration_since(time);
+
+                            if delta.as_secs_f32() > 1.0 {
+                                T = Some(now);
+                                println!("{}", timer_state.get_fps());
+                            }
+                        } else {
+                            T = Some(std::time::Instant::now());
+                        }
+                    }
+
+                    let move_axis = Vec3f::new(
+                        (input_state.is_key_pressed(input::KeyCode::KeyD) as i32 - input_state.is_key_pressed(input::KeyCode::KeyA) as i32) as f32,
+                        (input_state.is_key_pressed(input::KeyCode::KeyR) as i32 - input_state.is_key_pressed(input::KeyCode::KeyF) as i32) as f32,
+                        (input_state.is_key_pressed(input::KeyCode::KeyW) as i32 - input_state.is_key_pressed(input::KeyCode::KeyS) as i32) as f32,
+                    );
+                    let rotate_axis = Vec2f::new(
+                      (input_state.is_key_pressed(input::KeyCode::ArrowRight) as i32 - input_state.is_key_pressed(input::KeyCode::ArrowLeft) as i32) as f32,
+                      (input_state.is_key_pressed(input::KeyCode::ArrowDown) as i32 - input_state.is_key_pressed(input::KeyCode::ArrowUp) as i32) as f32,
+                    );
+
+                    if move_axis.length() <= 0.01 && rotate_axis.length() <= 0.01 {
+                        break 'camera_control;
+                    }
+
+                    let camera_location = self.render.get_camera().clone();
+                    let movement_delta = (
+                        camera_location.world_to_camera.x * move_axis.x +
+                        camera_location.world_to_camera.y * move_axis.y +
+                        camera_location.world_to_camera.z * move_axis.z
+                    ) * delta_time * 8.0;
+
+                    let direction = camera_location.world_to_camera.z;
+                    let mut azimuth = direction.y.acos();
+                    let mut elevator = direction.z.signum() * (
+                        direction.x / (
+                            direction.x * direction.x +
+                            direction.z * direction.z
+                        ).sqrt()
+                    ).acos();
+
+                    elevator += -rotate_axis.x * delta_time * 1.0;
+                    azimuth += rotate_axis.y * delta_time * 1.0;
+
+                    azimuth = azimuth.clamp(0.01, std::f32::consts::PI - 0.01);
+
+                    let new_direction = Vec3f{
+                        x: azimuth.sin() * elevator.cos(),
+                        y: azimuth.cos(),
+                        z: azimuth.sin() * elevator.sin()
+                    };
+
+                    self.render.set_camera(Camera::from_loc_at_up(camera_location.location + movement_delta, camera_location.location + movement_delta + new_direction, Vec3f::new(0.0, 1.0, 0.0)));
+
+                }
+
+                if let Some(window_surface) = window_context.get_surface() {
+                    self.render.render_mesh_wireframes(window_surface, std::iter::once(&self.mesh));
+                }
+
+                self.input.clear_changed();
+                self.timer.response();
+                window_context.window.request_redraw();
+            }
+            _ => {},
+        }
+    }
+}
+
+fn main() {
+    let mut app = Application::new();
+    let event_loop = winit::event_loop::EventLoop::new().expect("Error initializing event loop.");
+    event_loop.run_app(&mut app).expect("Error during application start.");
+
+
+} // fn main
+
+// file main.rs
