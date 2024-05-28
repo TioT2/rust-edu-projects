@@ -2,10 +2,11 @@ pub mod math;
 pub mod image;
 pub mod timer;
 pub mod input;
+pub mod fixed;
 
-use std::{arch::x86_64::_mm_movemask_epi8, sync::Arc};
+use std::sync::Arc;
 
-use image::{ImageBuffer, ImageBufferMut, ImageView, ImageViewMut};
+use image::{ImageBuffer, ImageBufferMut};
 use input::Input;
 use math::{Ext2, Ext2f32, Ext2us, Vec2, Vec2f, Vec3, Vec3f};
 use timer::Timer;
@@ -272,29 +273,12 @@ impl<'t> Surface<'t> {
         }
     } // fn draw_line_unchecked
 
-    pub fn draw_polygon_border(&mut self, polygon: &[Vec2<isize>], color: u32) {
-        if polygon.len() < 3 {
-            return;
-        }
-
-        unsafe {
-            let mut fp = polygon.as_ptr();
-            let fpe = fp.add(polygon.len() - 1);
-
-            self.draw_line(fp.read().x, fp.read().y, fpe.read().x, fpe.read().y, color);
-            while fp < fpe {
-                self.draw_line(fp.read().x, fp.read().y, fp.add(1).read().x, fp.add(1).read().y, color);
-                fp = fp.add(1);
-            }
-        }
-    }
-
-    pub fn draw_polygon(&mut self, polygon: &[Vec2<isize>], color: u32) {
+    pub fn draw_polygon(&mut self, polygon: &[Vec2<i32>], color: u32) {
         const INVALID_INDEX: usize = !0usize;
 
         let (start_index, end_index) = {
-            let mut min_y = isize::MAX;
-            let mut max_y = isize::MIN;
+            let mut min_y = i32::MAX;
+            let mut max_y = i32::MIN;
             let mut min_index = INVALID_INDEX;
             let mut max_index = INVALID_INDEX;
 
@@ -312,62 +296,98 @@ impl<'t> Surface<'t> {
             (min_index, max_index)
         };
 
-        if start_index == INVALID_INDEX {
+        if start_index == INVALID_INDEX || end_index == INVALID_INDEX {
             return;
         }
+
         let len = polygon.len();
+        const FIXED_BITS: u32 = 12;
 
         unsafe {
-            let mut y = polygon.get_unchecked(start_index).y;
-            let ey = polygon.get_unchecked(end_index).y;
-
-            let mut li = start_index;
-            let mut ri = start_index;
-
-
-            let mut lp = *polygon.get_unchecked(li);
-            let mut lfdxdy = 0f32;
-            let mut lfx = lp.x as f32;
-
-            let mut rp = *polygon.get_unchecked(ri);
-            let mut rfdxdy = 0f32;
-            let mut rfx = rp.x as f32;
-
-            let extent = Ext2::new(self.extent.w as isize, self.extent.h as isize);
+            let extent = Ext2::new(self.extent.w as i32, self.extent.h as i32);
             let bits = self.bits.as_mut_ptr();
+
+            let mut y = polygon.get_unchecked(start_index).y;
+            let ey = polygon.get_unchecked(end_index).y.min(extent.h - 1);
+
+            if ey <= 0 {
+                return;
+            }
+
+            let ld = 1;
+            let mut li = start_index;
+            let mut lp = *polygon.get_unchecked(start_index);
+            let mut lfdxdy = 0;
+            let mut lfx = 0;
+
+            let rd = len - 1;
+            let mut ri = start_index;
+            let mut rp = *polygon.get_unchecked(start_index);
+            let mut rfdxdy = 0;
+            let mut rfx = 0;
+
+            while lp.y <= 0 || rp.y <= 0 {
+                if lp.y <= rp.y {
+                    rfx += rfdxdy * (lp.y - y);
+                    y = lp.y;
+
+                    li = (li + ld) % len;
+                    let new_lp = *polygon.get_unchecked(li);
+                    let dy = new_lp.y - lp.y;
+                    lfdxdy = ((new_lp.x - lp.x) << FIXED_BITS) / if dy == 0 { 1 } else { dy };
+                    lfx = lp.x << FIXED_BITS;
+                    lp = new_lp;
+                } else {
+                    lfx += lfdxdy * (rp.y - y);
+                    y = rp.y;
+
+                    ri = (ri + rd) % len;
+                    let new_rp = *polygon.get_unchecked(ri);
+                    let dy = new_rp.y - rp.y;
+                    rfdxdy = ((new_rp.x - rp.x) << FIXED_BITS) / if dy == 0 { 1 } else  { dy };
+                    rfx = rp.x << FIXED_BITS;
+                    rp = new_rp;
+                }
+            }
 
             while y <= ey {
                 if y >= lp.y {
-                    li = (li + 1) % len;
+                    li = (li + ld) % len;
                     let new_lp = *polygon.get_unchecked(li);
-
-                    lfdxdy = (new_lp.x - lp.x) as f32 / (new_lp.y - lp.y) as f32;
-                    lfx = lp.x as f32;
+                    let dy = new_lp.y - lp.y;
+                    lfdxdy = ((new_lp.x - lp.x) << FIXED_BITS) / if dy == 0 { 1 } else { dy };
+                    lfx = lp.x << FIXED_BITS;
                     lp = new_lp;
                 } else {
                     lfx += lfdxdy;
                 }
 
                 if y >= rp.y {
-                    ri = (ri + len - 1) % len;
+                    ri = (ri + rd) % len;
                     let new_rp = *polygon.get_unchecked(ri);
-
-                    rfdxdy = (new_rp.x - rp.x) as f32 / (new_rp.y - rp.y) as f32;
-                    rfx = rp.x as f32;
+                    let dy = new_rp.y - rp.y;
+                    rfdxdy = ((new_rp.x - rp.x) << FIXED_BITS) / if dy == 0 { 1 } else  { dy };
+                    rfx = rp.x << FIXED_BITS;
                     rp = new_rp;
                 } else {
                     rfx += rfdxdy;
                 }
 
-                if y >= 0 && y < extent.h {
-                    let lbx = std::mem::transmute::<isize, usize>((lfx.to_int_unchecked::<isize>()).clamp(0, extent.w));
-                    let rbx = std::mem::transmute::<isize, usize>((rfx.to_int_unchecked::<isize>()).clamp(0, extent.w));
-                    let bp = bits.add(std::mem::transmute::<isize, usize>(y) * self.stride);
+                if y >= 0 {
+                    let mut lbx = std::mem::transmute::<i32, u32>((lfx >> FIXED_BITS).clamp(0, extent.w));
+                    let mut rbx = std::mem::transmute::<i32, u32>((rfx >> FIXED_BITS).clamp(0, extent.w));
 
-                    let mut p = bp.add(lbx.min(rbx));
-                    let end = bp.add(lbx.max(rbx) + 1);
+                    if lbx > rbx {
+                        let tmp = rbx;
+                        rbx = lbx;
+                        lbx = tmp;
+                    }
 
-                    while p < end {
+                    let bp = bits.add(std::mem::transmute::<i32, u32>(y) as usize * self.stride);
+                    let mut p = bp.add(lbx as usize);
+                    let end = bp.add(rbx as usize);
+
+                    while p <= end {
                         *p = color;
                         p = p.add(1);
                     }
@@ -628,17 +648,22 @@ impl Render {
         let proj_y_add = extent.h / 2.0;
         let proj_y_mul = proj_y_add * proj_y_y;
 
+        let cam_right_scaled = cam_right * proj_x_mul;
+        let cam_up_scaled = cam_up * proj_y_mul;
+        let cam_loc_right_scaled = cam_loc_right * proj_x_mul;
+        let cam_loc_up_scaled = cam_loc_up * proj_y_mul;
+
         let to_camera_space = |pt: Vec3f| {
-            let z = 1.0 / (pt.x * cam_dir.x   + pt.y * cam_dir.y   + pt.z * cam_dir.z   - cam_loc_dir);
+            let inv_z = 1.0 / (pt.x * cam_dir.x   + pt.y * cam_dir.y   + pt.z * cam_dir.z   - cam_loc_dir);
             Vec3f::new(
-                (pt.x * cam_right.x + pt.y * cam_right.y + pt.z * cam_right.z - cam_loc_right) * z * proj_x_mul + proj_x_add,
-                (pt.x * cam_up.x    + pt.y * cam_up.y    + pt.z * cam_up.z    - cam_loc_up   ) * z * proj_y_mul + proj_y_add,
-                z
+                (pt.x * cam_right_scaled.x + pt.y * cam_right_scaled.y + pt.z * cam_right_scaled.z - cam_loc_right_scaled) * inv_z + proj_x_add,
+                (pt.x * cam_up_scaled.x    + pt.y * cam_up_scaled.y    + pt.z * cam_up_scaled.z    - cam_loc_up_scaled   ) * inv_z + proj_y_add,
+                inv_z
             )
         };
 
         let mut polygon = Vec::<Vec3f>::with_capacity(16);
-        let mut ipolygon = Vec::<Vec2::<isize>>::with_capacity(16);
+        let mut ipolygon = Vec::with_capacity(16);
 
         for mesh in mesh_set {
             unsafe {
@@ -662,24 +687,25 @@ impl Render {
                             let (x0, y0, _) = polygon.get_unchecked(0).into_tuple();
                             let (x1, y1, _) = polygon.get_unchecked(1).into_tuple();
                             let (x2, y2, _) = polygon.get_unchecked(2).into_tuple();
-                            let dx0 = x1 - x0;
-                            let dy0 = y1 - y0;
-                            let dx1 = x2 - x1;
-                            let dy1 = y2 - y1;
-                            if dx0 * dy1 - dy0 * dx1 <= 0.0 {
+                            if (x1 - x0) * (y2 - y1) - (y1 - y0) * (x2 - x1) <= 0.0 {
                                 break 'rendering;
                             }
                         }
 
-                        ipolygon.clear();
-                        for p in &polygon {
-                            ipolygon.push(Vec2::<isize>::new(
-                                p.x.to_int_unchecked::<isize>(),
-                                p.y.to_int_unchecked::<isize>()
-                            ));
+                        'fill: {
+                            ipolygon.clear();
+                            for p in &polygon {
+                                ipolygon.push(Vec2::new(
+                                    p.x.to_int_unchecked::<i32>(),
+                                    p.y.to_int_unchecked::<i32>()
+                                ));
+                                if p.z >= proj_inv_near || p.z <= 0.0 {
+                                    break 'fill;
+                                }
+                            }
+                            let color = 0xCC;
+                            surface.draw_polygon(&ipolygon, u32::from_le_bytes([color, color, color, 0]));
                         }
-                        let color = 0xCC;
-                        surface.draw_polygon(&ipolygon, u32::from_le_bytes([color, color, color, 0]));
 
                         let mut fp = polygon.as_ptr();
                         let fpe = fp.add(polygon.len() - 1);
